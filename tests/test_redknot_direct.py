@@ -1249,6 +1249,89 @@ class TorchSelectorAndBankTests(unittest.TestCase):
         bcast = torch.tensor([7], dtype=torch.int32).expand(10)
         self.assertEqual(_index_select_rows(bcast, torch.tensor([0, 2, 5]), torch).tolist(), [7, 7, 7])
 
+    def test_host_only_deduplicated_flat_swa_and_device_isolation(self):
+        import torch
+        from redknot_direct.bank_store import BoundBank, pack_int4, unpack_int4
+
+        torch.manual_seed(7)
+        raw0 = torch.randn((32, 512), dtype=torch.bfloat16)
+        raw1 = torch.randn((32, 512), dtype=torch.bfloat16)
+        p0, s0 = pack_int4(raw0)
+        p1, s1 = pack_int4(raw1)
+
+        class CountingOps:
+            def __init__(self):
+                self.prepare_calls = 0
+
+            def prepare_swa(self, mod, raw, pos):
+                self.prepare_calls += 1
+                # Tag each row with position to prove exact position alignment.
+                return raw.unsqueeze(1) + pos.to(raw.dtype).view(-1, 1, 1) * 1e-3
+
+        layers = {3: SimpleNamespace(self_attn=SimpleNamespace()), 4: SimpleNamespace(self_attn=SimpleNamespace())}
+        # 3 docs sharing 2 unique keys (k0 appears twice -> flat table must hold 64 rows, not 96).
+        docs = [Document("k0", 4, 36), Document("k1", 36, 68), Document("k0", 68, 100)]
+        tensors = {
+            "k0": {"swa_full.3": p0.clone(), "swa_full.3.scale": s0.clone(), "swa_full.4": raw0.clone(), "global_raw.8": torch.zeros((32, 1024))},
+            "k1": {"swa_full.3": p1.clone(), "swa_full.3.scale": s1.clone(), "swa_full.4": raw1.clone(), "global_raw.8": torch.zeros((32, 1024))},
+        }
+        ops_flat = CountingOps()
+        bank_flat = BoundBank(layers, docs, 108, tensors, ops=ops_flat, release_source_swa=True)
+        self.assertTrue(bank_flat._host_swa)
+        self.assertEqual(bank_flat._flat_swa[3][0].shape[0], 64)
+        self.assertEqual(bank_flat._flat_swa[4][0].shape[0], 64)
+        # Source per-doc SWA tensors released immediately while global_raw stays intact.
+        self.assertNotIn("swa_full.3", tensors["k0"])
+        self.assertNotIn("swa_full.3.scale", tensors["k0"])
+        self.assertNotIn("swa_full.4", tensors["k1"])
+        self.assertIn("global_raw.8", tensors["k0"])
+
+        # Compare bit-exact parity against per-doc reference path on both INT4 (layer 3) and BF16 (layer 4).
+        ref_tensors = {
+            "k0": {"swa_full.3": p0, "swa_full.3.scale": s0, "swa_full.4": raw0},
+            "k1": {"swa_full.3": p1, "swa_full.3.scale": s1, "swa_full.4": raw1},
+        }
+        ops_ref = CountingOps()
+        bank_ref = BoundBank(layers, docs, 108, ref_tensors, ops=ops_ref, release_source_swa=False)
+        bank_ref._host_swa = False  # Force PR 1 per-doc fallback path as reference.
+
+        online_pos = torch.tensor([0, 1, 2, 3, 100, 101, 102, 103, 104, 105, 106, 107], dtype=torch.long)
+        prepared = torch.randn((len(online_pos), 1, 512), dtype=torch.bfloat16)
+        query = torch.tensor([10, 50, 90, 107], dtype=torch.long)
+
+        for layer in (3, 4):
+            ops_flat.prepare_calls = 0
+            ops_ref.prepare_calls = 0
+            mem_f, idx_f, lkp_f = bank_flat.swa_memory(layer, online_pos, prepared, query)
+            mem_r, idx_r, lkp_r = bank_ref.swa_memory(layer, online_pos, prepared, query)
+            self.assertEqual(ops_flat.prepare_calls, 1)
+            self.assertEqual(ops_ref.prepare_calls, 3)
+            self.assertTrue(torch.equal(mem_f, mem_r))
+            self.assertTrue(torch.equal(idx_f, idx_r))
+            self.assertTrue(torch.equal(lkp_f, lkp_r))
+
+        # Missing non-document online row still fails unconditionally on the host flat path.
+        missing_pos = torch.tensor([0, 2, 3, 100, 101, 102, 103, 104, 105, 106, 107], dtype=torch.long)
+        with self.assertRaises(RuntimeError) as ctx_miss:
+            bank_flat.swa_memory(3, missing_pos, prepared[: len(missing_pos)], query)
+        self.assertIn("Missing non-document online KV", str(ctx_miss.exception))
+
+        # unpack_int4(index=None) matches unpack_int4(index=arange).
+        self.assertTrue(torch.equal(unpack_int4(p0, s0), unpack_int4(p0, s0, torch.arange(len(p0)))))
+
+        # Non-CPU (device) tensors must NOT trigger host flattening (zero extra device memory).
+        meta_tensors = {
+            "k0": {
+                "swa_full.3": torch.empty((32, 256), dtype=torch.uint8, device="meta"),
+                "swa_full.3.scale": torch.empty((32, 1), dtype=torch.float32, device="meta"),
+            }
+        }
+        bank_dev = BoundBank(layers, [Document("k0", 4, 36)], 40, meta_tensors, ops=CountingOps(), release_source_swa=True)
+        self.assertFalse(bank_dev._host_swa)
+        self.assertEqual(bank_dev._flat_swa, {})
+        self.assertIsNone(bank_dev._doc_row_map_cpu)
+        self.assertIn("swa_full.3", meta_tensors["k0"])
+
 
 if __name__ == "__main__":
     unittest.main()

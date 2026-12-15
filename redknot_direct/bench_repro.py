@@ -536,7 +536,9 @@ def load_and_bind_bank(
     local_err = None
     try:
         payload = store.load(docs, device, residency=residency)
-        bank = bound_bank_cls(layers, docs, length, payload)
+        bank = bound_bank_cls(layers, docs, length, payload, release_source_swa=(residency == "host"))
+        if residency == "host":
+            payload = None
         if sync_fn is not None:
             sync_fn()
     except Exception as exc:

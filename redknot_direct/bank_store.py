@@ -31,16 +31,21 @@ def pack_int4(rows):
     return ((q[:, ::2] | (q[:, 1::2] << 4)).contiguous(), scale.contiguous())
 
 
-def unpack_int4(packed, scale, index):
+def unpack_int4(packed, scale, index=None):
     import torch
 
     if packed.ndim != 2 or scale.ndim != 2 or scale.shape[0] != packed.shape[0] or scale.shape[1] != 1:
         raise ValueError(
             f"unpack_int4 shape mismatch: packed={tuple(packed.shape)}, scale={tuple(scale.shape)}."
         )
-    pairs = packed.index_select(0, index)
-    x = torch.stack((pairs & 15, pairs >> 4), dim=-1).reshape(len(index), packed.shape[1] * 2).to(torch.int8)
-    return (torch.where(x >= 8, x - 16, x).float() * scale.index_select(0, index)).bfloat16()
+    if index is not None:
+        pairs = packed.index_select(0, index)
+        sc = scale.index_select(0, index)
+    else:
+        pairs = packed
+        sc = scale
+    x = torch.stack((pairs & 15, pairs >> 4), dim=-1).reshape(pairs.shape[0], packed.shape[1] * 2).to(torch.int8)
+    return (torch.where(x >= 8, x - 16, x).float() * sc).bfloat16()
 
 
 def token_digest(ids):
@@ -215,9 +220,24 @@ class BankStore:
 
 
 class BoundBank:
-    def __init__(self, native_layers, documents, length, tensors, *, ops=None, write_chunk_compressed=8192):
-        self.layers, self.docs, self.length, self.tensors = native_layers, documents, length, tensors
+    def __init__(
+        self,
+        native_layers,
+        documents,
+        length,
+        tensors,
+        *,
+        ops=None,
+        write_chunk_compressed=8192,
+        release_source_swa=False,
+    ):
+        self.layers, self.docs, self.length = native_layers, documents, length
+        self.tensors = {k: dict(v) for k, v in tensors.items()} if release_source_swa else tensors
         self.write_chunk_compressed = write_chunk_compressed
+        self._doc_row_map_cpu = None
+        self._doc_row_map_dev = None
+        self._flat_swa = {}
+        self._host_swa = False
         if ops is not None:
             self.ops = ops
         else:
@@ -226,12 +246,97 @@ class BoundBank:
             from .runtime.s1_cache import NativeCacheOps
 
             self.ops = NativeCacheOps(torch, allow_cuda_sync)
+        self._init_host_flat_swa(release_source_swa=release_source_swa, source_tensors=tensors)
+
+    def _init_host_flat_swa(self, *, release_source_swa=False, source_tensors=None):
+        """Deduplicate and flatten host-resident SWA tables by unique key.
+
+        Device-resident (CUDA / --bank-residency device) banks are left untouched so zero extra
+        device HBM is allocated. When release_source_swa=True, each layer's per-document host SWA
+        tensors are popped immediately after concatenation so peak extra host RAM stays bounded to
+        one layer and steady-state host RAM does not double.
+        """
+        if not self.docs:
+            return
+        unique_keys = []
+        key_offset = {}
+        key_length = {}
+        total_unique_rows = 0
+        for d in self.docs:
+            span = d.end - d.start
+            if d.key not in key_offset:
+                key_offset[d.key] = total_unique_rows
+                key_length[d.key] = span
+                unique_keys.append(d.key)
+                total_unique_rows += span
+            elif key_length[d.key] != span:
+                raise ValueError(f"Duplicate bank key {d.key!r} bound with conflicting lengths.")
+        swa_tensors = [
+            t
+            for k in unique_keys
+            for name, t in self.tensors[k].items()
+            if name.startswith("swa_full.")
+        ]
+        if not swa_tensors or not all(t.device.type == "cpu" for t in swa_tensors):
+            return
+        import torch
+
+        row_map = torch.full((self.length,), -1, dtype=torch.long)
+        for d in self.docs:
+            base = key_offset[d.key]
+            row_map[d.start : d.end] = torch.arange(base, base + (d.end - d.start), dtype=torch.long)
+        self._doc_row_map_cpu = row_map
+        layer_ids = sorted(
+            int(name.split(".")[1])
+            for name in self.tensors[unique_keys[0]]
+            if name.startswith("swa_full.") and not name.endswith(".scale")
+        )
+        for layer in layer_ids:
+            prefix = f"swa_full.{layer}"
+            if not all(prefix in self.tensors[k] for k in unique_keys):
+                continue
+            has_scale = prefix + ".scale" in self.tensors[unique_keys[0]]
+            if len(unique_keys) == 1:
+                k0 = unique_keys[0]
+                stored = self.tensors[k0].pop(prefix) if release_source_swa else self.tensors[k0][prefix]
+                scale = (
+                    (self.tensors[k0].pop(prefix + ".scale") if release_source_swa else self.tensors[k0][prefix + ".scale"])
+                    if has_scale
+                    else None
+                )
+            else:
+                parts = [self.tensors[k].pop(prefix) if release_source_swa else self.tensors[k][prefix] for k in unique_keys]
+                stored = torch.cat(parts, dim=0).contiguous()
+                del parts
+                if has_scale:
+                    sparts = [
+                        self.tensors[k].pop(prefix + ".scale") if release_source_swa else self.tensors[k][prefix + ".scale"]
+                        for k in unique_keys
+                    ]
+                    scale = torch.cat(sparts, dim=0).contiguous()
+                    del sparts
+                else:
+                    scale = None
+            if release_source_swa and source_tensors is not None:
+                for k in unique_keys:
+                    source_tensors[k].pop(prefix, None)
+                    if has_scale:
+                        source_tensors[k].pop(prefix + ".scale", None)
+            self._flat_swa[layer] = (stored, scale)
+        self._host_swa = bool(self._flat_swa)
+
+    def _get_doc_row_map(self, device):
+        if self._doc_row_map_dev is None or self._doc_row_map_dev.device != device:
+            self._doc_row_map_dev = self._doc_row_map_cpu.to(device)
+        return self._doc_row_map_dev
 
     def _slice_to_device(self, tensor, start, end, device):
         chunk = tensor[start:end]
         return chunk.to(device) if chunk.device != device else chunk
 
-    def _assemble_global_slice(self, layer, start_tok, end_tok, positions, online_raw, device, *, require_full=False):
+    def _assemble_global_slice(
+        self, layer, start_tok, end_tok, positions, online_raw, device, *, require_full=False, online_bounds=None
+    ):
         import torch
 
         width = 512 if layer == 20 else 1024
@@ -249,9 +354,12 @@ class BoundBank:
                 if covered is not None:
                     covered[lo - start_tok : hi - start_tok] = True
         if positions is not None and online_raw is not None and positions.numel():
-            pos_long = positions.long()
-            lo_idx = int(torch.searchsorted(pos_long, start_tok, right=False).item())
-            hi_idx = int(torch.searchsorted(pos_long, end_tok, right=False).item())
+            pos_long = positions.long() if positions.dtype != torch.long else positions
+            if online_bounds is not None:
+                lo_idx, hi_idx = online_bounds
+            else:
+                lo_idx = int(torch.searchsorted(pos_long, start_tok, right=False).item())
+                hi_idx = int(torch.searchsorted(pos_long, end_tok, right=False).item())
             if lo_idx < hi_idx:
                 local_pos = pos_long[lo_idx:hi_idx] - start_tok
                 buf.index_copy_(0, local_pos, online_raw[lo_idx:hi_idx].to(dtype))
@@ -321,15 +429,50 @@ class BoundBank:
 
     def write_global(self, layer, positions, online_raw, cache, meta):
         """Stream global KV writes in bounded chunks (<=64 MiB per fp32 scratch buffer)."""
+        import torch
+
         mod = self.layers[layer].self_attn
         ratio = mod.kv_compress_ratio
         dev = positions.device
         count = self.length // ratio
         step = self.write_chunk_compressed
-        for a in range(0, count, step):
+        pos_long = positions.long()
+
+        # Verify full coverage once upfront instead of syncing per chunk.
+        covered = torch.zeros(self.length, device=dev, dtype=torch.bool)
+        for d in self.docs:
+            covered[d.start : d.end] = True
+        if pos_long.numel():
+            covered[pos_long] = True
+        keep = min(self.length, cache.ca_state.shape[1]) if ratio == 2 else 0
+        req_end = self.length if keep else count * ratio
+        if req_end > 0:
+            assert_device_true(covered[:req_end], "Missing uncovered global KV gap positions.", torch_module=torch)
+
+        # Vectorize all chunk + carry searchsorted boundaries in one sync.
+        chunk_starts = list(range(0, count, step))
+        chunk_edges = [a * ratio for a in chunk_starts]
+        if chunk_starts:
+            chunk_edges.append(count * ratio)
+        if keep:
+            chunk_edges.extend([self.length - keep, self.length])
+        if pos_long.numel() and chunk_edges:
+            edges_t = torch.tensor(chunk_edges, device=dev, dtype=torch.long)
+            edge_idx = torch.searchsorted(pos_long, edges_t, right=False).cpu().tolist()
+        else:
+            edge_idx = [0] * len(chunk_edges)
+
+        for ci, a in enumerate(chunk_starts):
             z = min(count, a + step)
             chunk_raw = self._assemble_global_slice(
-                layer, a * ratio, z * ratio, positions, online_raw, dev, require_full=True
+                layer,
+                a * ratio,
+                z * ratio,
+                pos_long,
+                online_raw,
+                dev,
+                require_full=False,
+                online_bounds=(edge_idx[ci], edge_idx[ci + 1]),
             )
             canonical = self.ops.compress_canonical(mod, chunk_raw.contiguous())
             slots = meta.slot_mapping_store_ca[mod.ratio_key][a:z]
@@ -339,13 +482,18 @@ class BoundBank:
                 is_prompt=True,
             )
             self.ops.store_main_and_index(mod, canonical, cache, view)
-        if ratio == 2:
-            keep = min(self.length, cache.ca_state.shape[1])
-            if keep:
-                carry_raw = self._assemble_global_slice(
-                    layer, self.length - keep, self.length, positions, online_raw, dev, require_full=True
-                )
-                self.ops.update_compressor_carry(mod, carry_raw, cache, meta, self.length)
+        if keep:
+            carry_raw = self._assemble_global_slice(
+                layer,
+                self.length - keep,
+                self.length,
+                pos_long,
+                online_raw,
+                dev,
+                require_full=False,
+                online_bounds=(edge_idx[-2], edge_idx[-1]),
+            )
+            self.ops.update_compressor_carry(mod, carry_raw, cache, meta, self.length)
 
     def swa_memory(self, layer, positions, prepared, query, *, min_key_pos=0):
         """Map each selected query to its literal causal SWA window plus the final decode ring."""
@@ -368,29 +516,48 @@ class BoundBank:
         memory = prepared.new_empty((len(absolute), 1, 512))
         offline = needed.clone()
         offline[positions] = False
-        for d in self.docs:
-            ix = torch.where(offline[d.start : d.end])[0]
-            if ix.numel():
-                prefix = f"swa_full.{layer}"
-                table = self.tensors[d.key]
-                stored = table[prefix]
-                if stored.device != dev:
-                    ix_src = ix.cpu()
-                    if prefix + ".scale" in table:
-                        packed_sel = stored.index_select(0, ix_src).to(dev)
-                        scale_sel = table[prefix + ".scale"].index_select(0, ix_src).to(dev)
-                        raw = unpack_int4(packed_sel, scale_sel, torch.arange(len(ix), device=dev))
-                    else:
-                        raw = stored.index_select(0, ix_src).to(dev)
+        if self._host_swa and layer in self._flat_swa:
+            # Host-resident fast path: single gather/H2D/unpack/prepare_swa across all unique-key docs.
+            offline_pos = torch.where(offline)[0]
+            if offline_pos.numel():
+                ix_src = self._get_doc_row_map(dev).index_select(0, offline_pos).cpu()
+                if int(ix_src.min().item()) < 0:
+                    raise RuntimeError("Missing non-document online KV.")
+                stored, scale = self._flat_swa[layer]
+                if scale is not None:
+                    packed_sel = stored.index_select(0, ix_src).to(dev)
+                    scale_sel = scale.index_select(0, ix_src).to(dev)
+                    raw = unpack_int4(packed_sel, scale_sel)
                 else:
-                    if prefix + ".scale" in table:
-                        raw = unpack_int4(stored, table[prefix + ".scale"], ix)
+                    raw = stored.index_select(0, ix_src).to(dev)
+                pos = offline_pos.int()
+                memory.index_copy_(0, lookup[offline_pos], self.ops.prepare_swa(self.layers[layer].self_attn, raw, pos))
+        else:
+            for d in self.docs:
+                ix = torch.where(offline[d.start : d.end])[0]
+                if ix.numel():
+                    prefix = f"swa_full.{layer}"
+                    table = self.tensors[d.key]
+                    stored = table[prefix]
+                    if stored.device != dev:
+                        ix_src = ix.cpu()
+                        if prefix + ".scale" in table:
+                            packed_sel = stored.index_select(0, ix_src).to(dev)
+                            scale_sel = table[prefix + ".scale"].index_select(0, ix_src).to(dev)
+                            raw = unpack_int4(packed_sel, scale_sel)
+                        else:
+                            raw = stored.index_select(0, ix_src).to(dev)
                     else:
-                        raw = stored.index_select(0, ix)
-                pos = (ix + d.start).int()
-                memory.index_copy_(0, lookup[pos.long()], self.ops.prepare_swa(self.layers[layer].self_attn, raw, pos))
-            offline[d.start : d.end] = False
-        assert_device_true(~offline, "Missing non-document online KV.", torch_module=torch)
+                        if prefix + ".scale" in table:
+                            raw = unpack_int4(stored, table[prefix + ".scale"], ix)
+                        else:
+                            raw = stored.index_select(0, ix)
+                    pos = (ix + d.start).int()
+                    memory.index_copy_(
+                        0, lookup[pos.long()], self.ops.prepare_swa(self.layers[layer].self_attn, raw, pos)
+                    )
+                offline[d.start : d.end] = False
+            assert_device_true(~offline, "Missing non-document online KV.", torch_module=torch)
         hit = needed[positions]
         memory.index_copy_(0, lookup[positions[hit]], prepared[hit])
         # Left-pack valid SWA indices before -1 padding to match native expand_swa_index layout;

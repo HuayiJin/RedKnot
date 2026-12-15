@@ -130,7 +130,7 @@ Quality summary (same direct engine):
 
 - `device_backend.py`: shared CUDA / Ascend NPU helpers (accelerator detection, `int16`/`int32` SF ABI, fused transform resolution, unconditional NPU/CPU assertions, stream/event/memory helpers).
 - `selector.py`: unified `parse_keep_pct` / `parse_keep_pct_list`, `Document`, `Selector`, and native `score_suffix`.
-- `bank_store.py`: atomic `.safetensors` bank (`int4` two's-complement / `bf16` SWA + `bf16` Pre-RoPE global KV), `BoundBank` (host/device residency, bounded streaming global writes), `document_capture`, and collective rank-error convergence.
+- `bank_store.py`: atomic `.safetensors` bank (`int4` two's-complement / `bf16` SWA + `bf16` Pre-RoPE global KV), `BoundBank` (host-only unique-key deduplicated flat SWA gather with immediate source release, untouched device residency, vectorized streaming global writes), `document_capture`, and collective rank-error convergence.
 - `direct_prefill.py`: `DirectPrefill` hook for `runner.execute_main_model`, pre-MoE `L20` YoCo compaction, `PromptEmbedding` (`L14` Engram reuse), `HostTransferPool` (pinned with pageable fallback), and `FrontFrames`.
 - `hardware_profile.py`: SM90, SM10.3, and Ascend 950DT EP8 profiles, unified `resolve_execution_config`, and pre-bank-build `check_stage_capacity`.
 - `h200_dispatch.py`: SM90-only `EPBuffer.dispatch` sync and process-private `tl.int64` row-offset guard.
