@@ -1,4 +1,6 @@
-"""Decode profile environment settings and CUDA graph replay accounting."""
+"""Decode profile environment settings and CUDA/ACL graph replay accounting."""
+from __future__ import annotations
+
 from dataclasses import dataclass
 from .contract import require
 
@@ -6,12 +8,22 @@ from .contract import require
 @dataclass(frozen=True)
 class DecodeProfile:
     name: str
+    mtp_tokens_override: int | None = None
+    batch_invariant: int = 1
 
     def __post_init__(self):
         require(self.name in ("base", "dspark"), "only base and dspark profiles are registered")
+        require(self.batch_invariant in (0, 1), "batch_invariant must be 0 or 1")
+        if self.mtp_tokens_override is not None:
+            require(
+                type(self.mtp_tokens_override) is int and self.mtp_tokens_override >= 0,
+                "mtp_tokens_override must be a non-negative integer",
+            )
 
     @property
     def mtp_tokens(self):
+        if self.mtp_tokens_override is not None:
+            return self.mtp_tokens_override
         return 0 if self.name == "base" else 5
 
     @property
@@ -24,12 +36,14 @@ class DecodeProfile:
 
     @property
     def mtp_varlen(self):
-        return self.name == "dspark"
+        return self.name == "dspark" and self.mtp_tokens > 0
 
     def environment(self, args=None):
+        batch_inv = self.batch_invariant if args is None else getattr(args, "batch_invariant", self.batch_invariant)
+        require(batch_inv in (0, 1), "batch_invariant must be 0 or 1")
         require(
-            getattr(args, "batch_invariant", 1) == 1 and getattr(args, "prefill_attempt_interval", 1) == 1,
-            "direct prefill fixes batch invariance and prefill intervals to one",
+            getattr(args, "prefill_attempt_interval", 1) == 1,
+            "direct prefill fixes prefill_attempt_interval to one",
         )
         return {
             "DEEPINFER_USE_NEXTN_DECODE": str(self.mtp_tokens),
@@ -40,7 +54,7 @@ class DecodeProfile:
             "DEEPINFER_ENFORCE_EAGER": str(int(not self.cuda_graphs)),
             "DEEPINFER_DFLASH_ENFORCE_EAGER": str(int(not self.cuda_graphs)),
             "DEEPINFER_ZERO_OVERHEAD_SCHEDULING": "1",
-            "DEEPINFER_BATCH_INVARIANT": "1",
+            "DEEPINFER_BATCH_INVARIANT": str(int(batch_inv)),
             "DEEPINFER_PREFILL_ATTEMPT_INTERVAL": "1",
             "DEEPINFER_PREFILL_ANY_ATTEMPT_INTERVAL": "1",
             "DEEPINFER_EXPERT_REARRANGEMENT_STEP_INTERVAL": "0",
@@ -53,7 +67,7 @@ class DecodeProfile:
 
 
 class GraphReplayMeter:
-    """Count successful calls to the native CUDA graph runners without GPU reads."""
+    """Count successful calls to the native graph runners without device reads."""
 
     def __init__(self, model_runner):
         self.entries = {}

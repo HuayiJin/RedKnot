@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import random
 import re
@@ -151,12 +152,81 @@ def corpus(archive):
     return texts
 
 
-def doc_spans(start, end, ids):
+def _atomic_write_bytes(path: Path, data: bytes):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    try:
+        with tmp.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _safetensors_shard_fingerprint(path: Path):
+    """Fast content-bound shard signature: size + safetensors header + head/tail 64 KiB boundary bytes."""
+    size = path.stat().st_size
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        if size <= 131072:
+            digest.update(handle.read())
+        else:
+            head = handle.read(65536)
+            digest.update(head)
+            if len(head) >= 8:
+                header_len = int.from_bytes(head[:8], "little")
+                if 0 < header_len <= min(64 * 1024 * 1024, size - 8) and 8 + header_len > len(head):
+                    handle.seek(len(head))
+                    remaining = 8 + header_len - len(head)
+                    while remaining > 0:
+                        chunk = handle.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        remaining -= len(chunk)
+            handle.seek(max(0, size - 65536))
+            digest.update(handle.read(65536))
+    return (path.name, size, digest.hexdigest())
+
+
+def resolve_model_checkpoint_id(model_path):
+    """Derive a weight-bound checkpoint fingerprint (config + tokenizer + index + shard headers/boundaries)."""
+    path = Path(model_path).expanduser()
+    if not path.is_dir():
+        return sha(path.read_bytes()) if path.is_file() else str(model_path)
+    parts = {}
+    for name in ("config.json", "tokenizer.json", "model.safetensors.index.json"):
+        candidate = path / name
+        if candidate.is_file():
+            parts[name] = sha(candidate.read_bytes())
+    shards = sorted(
+        _safetensors_shard_fingerprint(p) for p in path.iterdir() if p.is_file() and p.suffix == ".safetensors"
+    )
+    if shards:
+        parts["safetensors_shards"] = shards
+    if not parts:
+        return str(path.resolve())
+    return sha(encoded(parts))
+
+
+def doc_spans(start, end, ids, *, source_id=None):
     if end - start < 256:
         return []
     count = max(1, (end - start + 16383) // 16384)
     edges = [start + (end - start) * i // count for i in range(count + 1)]
-    return [dict(input_start=a, input_end=b, document_id=sha(encoded(ids[a:b]))) for a, b in zip(edges, edges[1:])]
+    src_id = source_id or sha(encoded(ids[start:end]))[:16]
+    return [
+        dict(
+            input_start=a,
+            input_end=b,
+            document_id=sha(encoded(ids[a:b])),
+            source_id=src_id,
+            source_offset=a - start,
+        )
+        for a, b in zip(edges, edges[1:])
+    ]
 
 
 def row(index, prefix, body, suffix, gold, kind):
@@ -167,7 +237,7 @@ def row(index, prefix, body, suffix, gold, kind):
         input_ids=ids,
         input_tokens=len(ids),
         input_ids_sha256=sha(encoded(ids)),
-        documents=doc_spans(len(prefix), len(prefix) + len(body), ids),
+        documents=doc_spans(len(prefix), len(prefix) + len(body), ids, source_id=f"{kind}-{index}"),
         references=[],
         objective_gold=gold,
     )
@@ -295,7 +365,7 @@ def build_parser():
     parser.add_argument("--length", type=int, default=131072)
     parser.add_argument("--per-task", type=int, default=16)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--ep-size", type=int, choices=(4, 8), default=8)
+    parser.add_argument("--ep-size", type=int, choices=(4, 8, 16), default=8)
     parser.add_argument(
         "--keep-pct",
         default=",".join(DEFAULT_BENCH_KEEP_PCTS),
@@ -306,8 +376,11 @@ def build_parser():
     parser.add_argument("--essay-archive", type=Path)
     parser.add_argument(
         "--checkpoint-id",
-        help="Bank namespace key for the checkpoint. Defaults to the tokenizer.json SHA-256.",
+        help="Bank namespace key for the checkpoint. Defaults to a weight-bound fingerprint of config + tokenizer + shards.",
     )
+    parser.add_argument("--warmup", type=int, default=0, help="Warmup waves per group written into cases.json (default: 0).")
+    parser.add_argument("--repeats", type=int, default=1, help="Measured waves per group written into cases.json (default: 1).")
+    parser.add_argument("--fixed", action="store_true", help="Set ignore_eos=True fixed-length decoding in cases.json.")
     parser.add_argument("--files", type=Path, nargs="*", default=[])
     parser.add_argument("--question", default="Summarize the document briefly.")
     return parser
@@ -339,7 +412,7 @@ def main(argv=None):
         raw = gzip.compress(encoded(x), compresslevel=4, mtime=0)
         # Normalize gzip OS header byte across platforms.
         raw = raw[:9] + bytes([255]) + raw[10:]
-        (dst / name).write_bytes(raw)
+        _atomic_write_bytes(dst / name, raw)
         manifest.append(
             dict(
                 index=x["index"],
@@ -370,32 +443,35 @@ def main(argv=None):
                     include_full=include_full,
                     keep_pcts=list(row_keep_pcts),
                     limits=[limit],
-                    warmup=0,
-                    repeats=1,
-                    fixed=False,
+                    warmup=args.warmup,
+                    repeats=args.repeats,
+                    fixed=args.fixed,
                 )
             )
     if not groups:
         raise ValueError("No inputs")
-    (dst / "cases.json").write_bytes(encoded(dict(checkpoint_id=args.checkpoint_id or tok.identity, groups=groups)))
-    (dst / "manifest.json").write_bytes(
-        encoded(
-            dict(
-                mode=args.mode,
-                seed=args.seed,
-                ep_size=width,
-                include_full=include_full,
-                keep_pcts=list(keep_pcts),
-                tokenizer_sha256=tok.identity,
-                corpus_mode=args.haystack if args.mode == "ruler" else None,
-                corpus_sha256=(ESSAY_HASH if args.haystack == "essay" else sha(NOISE.encode()))
-                if args.mode == "ruler"
-                else None,
-                rows=manifest,
-                cases_sha256=sha((dst / "cases.json").read_bytes()),
-            )
+    model_ckpt = resolve_model_checkpoint_id(args.model)
+    resolved_ckpt = args.checkpoint_id or model_ckpt
+    cases_bytes = encoded(dict(checkpoint_id=resolved_ckpt, model_checkpoint_id=model_ckpt, groups=groups))
+    _atomic_write_bytes(dst / "cases.json", cases_bytes)
+    manifest_bytes = encoded(
+        dict(
+            mode=args.mode,
+            seed=args.seed,
+            ep_size=width,
+            include_full=include_full,
+            keep_pcts=list(keep_pcts),
+            tokenizer_sha256=tok.identity,
+            model_checkpoint_id=model_ckpt,
+            corpus_mode=args.haystack if args.mode == "ruler" else None,
+            corpus_sha256=(ESSAY_HASH if args.haystack == "essay" else sha(NOISE.encode()))
+            if args.mode == "ruler"
+            else None,
+            rows=manifest,
+            cases_sha256=sha(cases_bytes),
         )
     )
+    _atomic_write_bytes(dst / "manifest.json", manifest_bytes)
     print(f"{len(manifest)} cases, {len(groups)} EP{width} groups")
 
 

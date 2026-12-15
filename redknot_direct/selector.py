@@ -1,4 +1,4 @@
-"""Unified keep-pct parsing and causal suffix selection on the two-token C2 grid."""
+"""Unified keep-pct parsing, configurable anchor layers, and causal suffix selection on C2."""
 from dataclasses import dataclass
 from decimal import Decimal
 import math
@@ -6,6 +6,7 @@ import math
 DEFAULT_KEEP_PCT = "9+3"
 DEFAULT_BENCH_KEEP_PCTS = ("9+3", "12+4+4")
 FULL_LABEL = "full"
+VALID_STAGE_LAYERS = (2, 8, 14, 20)
 STAGE_LAYERS = (2, 14, 20)
 HEAD128_THRESHOLD = 98304
 SPAN_THRESHOLD = 98304
@@ -21,13 +22,37 @@ def _fmt_pct(value):
     return format(Decimal(f"{rounded:.6f}").normalize(), "f")
 
 
+def parse_stage_layers(raw=None):
+    """Parse anchor-layer schedule (e.g. '2,14,20', '2,8,20', '2,8')."""
+    if raw is None:
+        return STAGE_LAYERS
+    if isinstance(raw, str):
+        parts = [part.strip() for part in raw.split(",") if part.strip()]
+        if not parts:
+            raise ValueError(f"Invalid --stage-layers {raw!r}; expected comma-separated integers starting with 2.")
+        try:
+            layers = tuple(int(part) for part in parts)
+        except ValueError as exc:
+            raise ValueError(f"Invalid --stage-layers {raw!r}; values must be integers.") from exc
+    else:
+        layers = tuple(int(v) for v in raw)
+    if not layers or layers[0] != 2:
+        raise ValueError(f"Invalid stage_layers {layers!r}; schedule must start at layer 2.")
+    if any(layer not in VALID_STAGE_LAYERS for layer in layers):
+        raise ValueError(f"Invalid stage_layers {layers!r}; allowed global anchor layers are {VALID_STAGE_LAYERS}.")
+    if any(b <= a for a, b in zip(layers, layers[1:])):
+        raise ValueError(f"Invalid stage_layers {layers!r}; layers must be strictly increasing.")
+    return layers
+
+
 @dataclass(frozen=True)
 class KeepPctSpec:
-    """Normalized incremental stage keep percentages for L2 -> L14 -> L20 selection."""
+    """Normalized incremental stage keep percentages for progressive anchor selection."""
 
     stages: tuple
     cumulative_fractions: tuple
     normalized: str
+    stage_layers: tuple = STAGE_LAYERS
 
     @property
     def num_stages(self):
@@ -39,28 +64,35 @@ class KeepPctSpec:
 
     @property
     def anchor_layers(self):
-        return STAGE_LAYERS[: self.num_stages]
+        return self.stage_layers[: self.num_stages]
 
 
-def parse_keep_pct(spec):
+def parse_keep_pct(spec, *, stage_layers=None):
     """Parse `Stage1[+Stage2[+Stage3]]` incremental keep percentages.
 
     Examples:
-      - ``"9+3"`` -> two-stage L2 (9%) + L14 (+3% = 12% total)
+      - ``"9+3"`` -> two-stage L2 (9%) + mid-bridge (+3% = 12% total)
       - ``"12+4+4"`` -> three-stage L2 (12%) + L14 (+4% = 16%) + L20 (+4% = 20%)
       - ``"20"`` or ``"20+0"`` -> single-stage L2 (20%)
     """
+    layers = parse_stage_layers(stage_layers)
     if isinstance(spec, KeepPctSpec):
-        return spec
+        if stage_layers is None or spec.stage_layers == layers:
+            return spec
+        if spec.num_stages > len(layers):
+            raise ValueError(
+                f"Spec {spec.normalized!r} has {spec.num_stages} stages, exceeding stage_layers {layers!r}."
+            )
+        return KeepPctSpec(spec.stages, spec.cumulative_fractions, spec.normalized, layers)
     if not isinstance(spec, str) or not spec.strip():
         raise ValueError(
             f"Invalid --keep-pct {spec!r}; expected 'Stage1[+Stage2[+Stage3]]' "
             "(e.g. '9+3', '12+4+4', '20')."
         )
     parts = [part.strip() for part in spec.strip().split("+")]
-    if not 1 <= len(parts) <= len(STAGE_LAYERS) or not all(parts):
+    if not 1 <= len(parts) <= len(layers) or not all(parts):
         raise ValueError(
-            f"Invalid --keep-pct {spec!r}; expected 1 to {len(STAGE_LAYERS)} '+'-separated "
+            f"Invalid --keep-pct {spec!r}; expected 1 to {len(layers)} '+'-separated "
             "percentages (e.g. '9+3', '12+4+4', '20')."
         )
     values = []
@@ -82,7 +114,7 @@ def parse_keep_pct(spec):
     if any(v == 0.0 for v in values):
         raise ValueError(
             f"Invalid --keep-pct {spec!r}; non-trailing zero stage is not supported "
-            "(layer 14 mid-bridge cannot be skipped)."
+            "(mid-bridge anchor cannot be skipped)."
         )
     labels = tuple(_fmt_pct(v) for v in values)
     canonical = tuple(float(label) for label in labels)
@@ -93,10 +125,15 @@ def parse_keep_pct(spec):
         cumulative.append(running / 100.0)
     if running > 100.0:
         raise ValueError(f"Invalid --keep-pct {spec!r}; sum of stages ({running:g}%) exceeds 100%.")
-    return KeepPctSpec(stages=canonical, cumulative_fractions=tuple(cumulative), normalized="+".join(labels))
+    return KeepPctSpec(
+        stages=canonical,
+        cumulative_fractions=tuple(cumulative),
+        normalized="+".join(labels),
+        stage_layers=layers,
+    )
 
 
-def parse_keep_pct_list(raw, *, allow_empty=False):
+def parse_keep_pct_list(raw, *, allow_empty=False, stage_layers=None):
     """Parse a comma-separated string or iterable of keep-pct specs, rejecting duplicates."""
     if isinstance(raw, str):
         stripped = raw.strip()
@@ -110,7 +147,7 @@ def parse_keep_pct_list(raw, *, allow_empty=False):
     specs = []
     seen = {}
     for item in items:
-        parsed = parse_keep_pct(item)
+        parsed = parse_keep_pct(item, stage_layers=stage_layers)
         if parsed.normalized in seen:
             raise ValueError(
                 f"Duplicate --keep-pct entry {item!r} (normalizes to {parsed.normalized!r}, "
@@ -137,10 +174,19 @@ class Document:
 
 
 class Selector:
-    def __init__(self, documents, length, keep_pct=DEFAULT_KEEP_PCT, device=None, window=None, head=None):
+    def __init__(
+        self,
+        documents,
+        length,
+        keep_pct=DEFAULT_KEEP_PCT,
+        device=None,
+        window=None,
+        head=None,
+        stage_layers=None,
+    ):
         import torch
 
-        self.spec = parse_keep_pct(keep_pct)
+        self.spec = parse_keep_pct(keep_pct, stage_layers=stage_layers)
         self.keep_pct = self.spec.normalized
         self.fractions = self.spec.cumulative_fractions
         self.length = length
@@ -251,7 +297,11 @@ class Selector:
 
 
 def score_suffix(indexer, queries, weights, keys, meta, ends, tile=128):
-    """Score candidate keys using DeepInfer's native Q/K layout across SM90 and SM10.3."""
+    """Score candidate keys using DeepInfer's native Q/K layout across CUDA and Ascend NPU.
+
+    Note: Ascend NPU index_attn omits `use_unaligned_ks=True`, so `local.ks` must stay
+    zero-initialized (aligned) on NPU.
+    """
     from copy import copy
     import torch
     from deepinfer.model_executor.models.v4_modules.index_attn import _align_mqa_weights
@@ -260,7 +310,7 @@ def score_suffix(indexer, queries, weights, keys, meta, ends, tile=128):
     weights = _align_mqa_weights(weights)
     count = len(keys[0])
     local = copy(meta)
-    local.ks = {indexer.ratio_key: torch.zeros_like(ends)}
+    local.ks = {indexer.ratio_key: torch.zeros_like(ends, dtype=torch.int32)}
     local.ke = {indexer.ratio_key: ends.int()}
     columns = torch.arange(count, device=ends.device)
     result = torch.full((count,), -math.inf, device=ends.device)

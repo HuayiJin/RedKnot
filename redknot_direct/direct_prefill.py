@@ -2,9 +2,13 @@
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
+import inspect
+import os
+import time
 from types import SimpleNamespace
 import torch
-from .runtime.s1_runtime import compact_metadata, gather_hidden, unwrap
+from .device_backend import assert_device_true, current_stream, new_event
+from .runtime.s1_runtime import _index_select_rows, compact_metadata, gather_hidden, normalize_metadata_views, unwrap
 from .selector import DEFAULT_KEEP_PCT, Selector, score_suffix
 
 LAZY_FIELDS = ("residual", "post_layer_mix", "comb_res_mix", "pre_layer_mix")
@@ -14,7 +18,7 @@ def take_lazy(value, indices):
     result = copy(value)
     for key in LAZY_FIELDS:
         field = getattr(value, key)
-        setattr(result, key, field.index_select(1, indices) if field is not None else None)
+        setattr(result, key, _index_select_rows(field, indices, torch, dim=1) if field is not None else None)
     return result
 
 
@@ -27,19 +31,47 @@ def combine(old, new, old_dest, new_dest, size, axis=0):
     return result
 
 
+def ensure_ngram_token_ids(model, meta):
+    """Populate contiguous `meta.ngram_token_ids` on DeepInfer@38da790616 before sparse compaction."""
+    if model.engram_runtime is None:
+        return None
+    existing = getattr(meta, "ngram_token_ids", None)
+    if existing is not None:
+        return existing
+    if hasattr(meta, "prepare_ngram_token_ids"):
+        from deepinfer.model_executor.models.v4_modules.engram import CompressedTokenizer
+
+        ngram_ids = meta.prepare_ngram_token_ids(
+            ngram_size=model.cfg.engram.engram_max_ngram_size,
+            pad_token=CompressedTokenizer.compressed_pad_token,
+            image_sentinel=CompressedTokenizer.IMAGE_SENTINEL,
+        )
+        meta.ngram_token_ids = ngram_ids
+        return ngram_ids
+    return None
+
+
 def embed_hooks(model, meta, wanted=None):
     if model.engram_runtime is None:
         return {}
-    import tile_kernels
+    if hasattr(model, "ngram_multipliers"):
+        import tile_kernels
 
-    keys = tile_kernels.engram.engram_hash(
-        meta.ngram_token_ids,
-        model.ngram_multipliers,
-        model.ngram_vocab_sizes,
-        model.ngram_offsets,
-        getattr(meta, "images_seq_mask", None),
-    )
-    hooks = model.engram_runtime.fetch(keys)
+        keys = tile_kernels.engram.engram_hash(
+            meta.ngram_token_ids,
+            model.ngram_multipliers,
+            model.ngram_vocab_sizes,
+            model.ngram_offsets,
+            getattr(meta, "images_seq_mask", None),
+        )
+        hooks = model.engram_runtime.fetch(keys)
+    else:
+        ngram_token_ids = ensure_ngram_token_ids(model, meta)
+        hooks = model.engram_runtime.fetch(
+            ngram_token_ids,
+            getattr(meta, "images_seq_mask", None),
+            is_prompt=meta.is_prompt,
+        )
     if wanted is not None:
         for i in tuple(hooks):
             if i not in wanted:
@@ -49,7 +81,7 @@ def embed_hooks(model, meta, wanted=None):
 
 def compact(meta, positions):
     result = compact_metadata(meta, positions, meta.cu_seqlens_q.new_tensor([0, len(positions)]))
-    result.input_ids = meta.input_ids.index_select(0, positions)
+    result.input_ids = _index_select_rows(meta.input_ids, positions, torch)
     return result
 
 
@@ -84,7 +116,11 @@ def sequence_view(seq, api, tokens, frame, runner):
 
 def position_rows(available, needed):
     ix = torch.searchsorted(available, needed)
-    torch._assert_async((available[ix.clamp(max=len(available) - 1)] == needed).all(), "Required positions absent.")
+    assert_device_true(
+        available[ix.clamp(max=len(available) - 1)] == needed,
+        "Required positions absent.",
+        torch_module=torch,
+    )
     return ix
 
 
@@ -112,17 +148,28 @@ class PromptEmbedding:
         return gather_hidden(value, rows, torch)
 
 
-class PinnedHostPool:
-    """Per-rank pinned host buffers guarded by CUDA events on asynchronous reuse."""
+class HostTransferPool:
+    """Per-rank host offload pool with pinned-memory fast path and safe pageable fallback."""
 
-    def __init__(self):
+    def __init__(self, *, allow_pinned=True, empty_fn=None):
         self.free = {}
         self.staging = {}
         self.allocated_bytes = self.peak_bytes = self.allocations = 0
         self.in_use = 0
+        self.pinned_enabled = bool(allow_pinned)
+        self.fallback_reason = None
+        self._empty_fn = empty_fn or torch.empty
 
     def _allocate(self, elements, dtype):
-        buf = torch.empty(elements, dtype=dtype, device="cpu", pin_memory=True)
+        if self.pinned_enabled:
+            try:
+                buf = self._empty_fn(elements, dtype=dtype, device="cpu", pin_memory=True)
+            except RuntimeError as exc:
+                self.pinned_enabled = False
+                self.fallback_reason = str(exc)
+                buf = self._empty_fn(elements, dtype=dtype, device="cpu", pin_memory=False)
+        else:
+            buf = self._empty_fn(elements, dtype=dtype, device="cpu", pin_memory=False)
         self.allocations += 1
         self.allocated_bytes += buf.numel() * buf.element_size()
         self.peak_bytes = max(self.peak_bytes, self.allocated_bytes)
@@ -158,7 +205,8 @@ class PinnedHostPool:
         slot = slots.pop(0)
         if slot is not None:
             buf, pending = slot
-            pending.synchronize()
+            if pending is not None:
+                pending.synchronize()
         else:
             buf = None
         if buf is None or buf.numel() < tensor.numel():
@@ -170,17 +218,30 @@ class PinnedHostPool:
         shape[dim] = len(indices)
         elements = tensor.numel() // tensor.shape[dim] * len(indices)
         view = buf[:elements].view(shape)
+        use_async = bool(buf.is_pinned()) and getattr(device, "type", str(device)) != "cpu"
+        done = None
         try:
             torch.index_select(tensor, dim, indices, out=view)
-            return view.to(device, non_blocking=True)
+            return view.to(device, non_blocking=use_async)
         finally:
-            done = torch.cuda.Event()
-            done.record(torch.cuda.current_stream(device))
+            if use_async:
+                done = new_event(torch)
+                done.record(current_stream(device, torch))
             slots.append((buf, done))
+
+    def stats(self):
+        return dict(
+            mode="pinned" if self.pinned_enabled else "pageable_fallback",
+            pinned_enabled=self.pinned_enabled,
+            allocated_bytes=self.allocated_bytes,
+            peak_bytes=self.peak_bytes,
+            allocations=self.allocations,
+            fallback_reason=self.fallback_reason,
+        )
 
     def clear(self):
         if self.in_use:
-            raise RuntimeError("Cannot clear a pinned pool with borrowed frames.")
+            raise RuntimeError("Cannot clear a host pool with borrowed frames.")
         for slots in [*self.free.values(), *self.staging.values()]:
             for slot in slots:
                 if slot is not None and slot[1] is not None:
@@ -190,32 +251,39 @@ class PinnedHostPool:
         self.allocated_bytes = 0
 
 
-HOST_POOL = PinnedHostPool()
+PinnedHostPool = HostTransferPool
+HOST_POOL = HostTransferPool()
 
 
 class FrontFrames:
-    def __init__(self, offload):
+    def __init__(self, offload, *, pool=None):
         self.columns = []
         self.offload = offload
         self.borrowed = []
+        self.pool = HOST_POOL if pool is None else pool
 
     def append(self, hidden, lazy, topk):
         values = [hidden, *(getattr(lazy, k) for k in LAZY_FIELDS), topk]
         if self.offload:
             copies = []
             owned = []
+            any_async = False
             try:
                 for src in values:
                     if src is None:
                         copies.append(None)
                     else:
-                        buf, dst = HOST_POOL.borrow(src)
+                        buf, dst = self.pool.borrow(src)
                         owned.append(buf)
                         copies.append(dst)
-                        dst.copy_(src, non_blocking=True)
+                        use_async = bool(buf.is_pinned()) and src.device.type != "cpu"
+                        any_async = any_async or use_async
+                        dst.copy_(src, non_blocking=use_async)
             finally:
-                event = torch.cuda.Event()
-                event.record()
+                event = None
+                if any_async:
+                    event = new_event(torch)
+                    event.record()
                 self.borrowed.extend((buf, event) for buf in owned)
         else:
             copies, event = values, None
@@ -229,13 +297,14 @@ class FrontFrames:
             local = positions[(positions >= start) & (positions < end)] - start
             if event is not None:
                 event.synchronize()
+            if self.offload:
                 local = local.cpu()
             for j, tensor in enumerate(tensors):
                 if tensor is None:
                     continue
                 dim = 1 if 1 <= j <= 4 else 0
                 value = (
-                    HOST_POOL.gather(tensor, dim, local, positions.device)
+                    self.pool.gather(tensor, dim, local, positions.device)
                     if self.offload
                     else tensor.index_select(dim, local)
                 )
@@ -247,7 +316,7 @@ class FrontFrames:
     def release(self):
         self.columns.clear()
         for buf, event in self.borrowed:
-            HOST_POOL.give_back(buf, event)
+            self.pool.give_back(buf, event)
         self.borrowed.clear()
 
 
@@ -274,6 +343,7 @@ class DirectPrefill:
         window=None,
         head=None,
         score_start=None,
+        stage_layers=None,
         complete_consumer=True,
         release_after_final_selection=True,
         release_layer_temporaries=True,
@@ -285,7 +355,9 @@ class DirectPrefill:
         self.length = length
         self.tokens = tokens
         self.device = self.model.embed_tokens.weight.device
-        self.selector = Selector(documents, length, keep_pct, self.device, window, head)
+        self.selector = Selector(
+            documents, length, keep_pct, self.device, window, head, stage_layers=stage_layers
+        )
         self.frames = FrontFrames(profile.offload_l2_residuals)
         self.masks = []
         self.front_work = 0
@@ -294,10 +366,20 @@ class DirectPrefill:
             if not profile.offload_l2_residuals and self.model.layers[14].engram is not None
             else None
         )
-        self.dflash = runner.model.MTP_module
-        if not self.dflash or any(i < 21 for i in self.dflash.target_layer_ids):
+        self.dflash = getattr(runner.model, "MTP_module", None)
+        if self.dflash is not None and any(i < 21 for i in self.dflash.target_layer_ids):
             raise ValueError("This direct tail requires DFlash targets in layers 21 and above.")
+        attn_probe = self.model.layers[3].self_attn
+        self._prefill_attn_takes_runtime = (
+            "cross_layer_runtime" in inspect.signature(attn_probe._prefill_attention).parameters
+        )
+        self._wv_takes_is_prompt = "is_prompt" in inspect.signature(attn_probe._wv_and_o_proj).parameters
         self.suffix = documents[-1].end if score_start is None else score_start
+        if not documents[-1].end <= self.suffix < length:
+            raise ValueError(
+                f"Causal suffix scoring requires documents[-1].end <= score_start < length, "
+                f"got score_start={self.suffix}, doc_end={documents[-1].end}, length={length}."
+            )
         self.front_scores = torch.full((length // 2,), -float("inf"), device=self.device)
         self.index_keys = {}
         self.ended = False
@@ -308,6 +390,17 @@ class DirectPrefill:
         self.consumer_work = None
         self.consumer_extra = None
         self.consumer_added = None
+        self.stage_work = []
+        self._profile_phases = os.environ.get("REDKNOT_PROFILE_PHASES", "0") == "1"
+        self.phase_timings = {}
+
+    def _tick(self, name, t0):
+        if not self._profile_phases:
+            return
+        from .device_backend import synchronize
+
+        synchronize(torch)
+        self.phase_timings[name] = self.phase_timings.get(name, 0.0) + (time.perf_counter() - t0)
 
     def with_required_consumer(self, selected, full, added=None):
         # The last ranking has already completed. Keep its original mask and promotion budget.
@@ -360,9 +453,11 @@ class DirectPrefill:
         return embed_hooks(self.model, meta, {layer}).get(layer)
 
     def prepare_keys(self):
-        # Materialize each index projection once per request before scoring.
-        for layer in (14, 20)[: len(self.selector.fractions) - 1]:
+        # Materialize each anchor index projection once per request before scoring.
+        t0 = time.perf_counter()
+        for layer in self.selector.spec.anchor_layers[1:]:
             self.index_keys[layer] = self.bank.index_keys(layer)
+        self._tick("prepare_keys", t0)
 
     def front(self, meta, caches):
         from unittest.mock import patch
@@ -418,7 +513,7 @@ class DirectPrefill:
         smeta = compact(full, pos.long())
         return score_suffix(a.index_attn, iq, weights, keys, smeta, ((pos + 1) // a.kv_compress_ratio).int())
 
-    def group(self, start, end, state, full, caches, former=None, added=None):
+    def group(self, start, end, state, full, caches, former=None, added=None, *, stage_tag=None):
         from deepinfer.model_executor.layers.tilelang_ops.load_paged_kv_cache import load_paged_kv_cache
         from deepinfer.model_executor.layers.tilelang_ops.store_kv_cache import store_kv_cache
         from deepinfer.model_executor.models.v4_modules.cross_layer import CrossLayerRuntime
@@ -430,6 +525,10 @@ class DirectPrefill:
         changed = added
         native = CrossLayerRuntime()
         mem_global = None
+        active_by_layer = {}
+        swa_calls = 0
+        global_writes = 0
+        total_rows = len(p)
         for i in range(start, end):
             layer = self.model.layers[i]
             a = layer.self_attn
@@ -442,6 +541,7 @@ class DirectPrefill:
                 changed = p[active]
             else:
                 active = torch.arange(len(p), device=p.device)
+            active_by_layer[str(i)] = len(active)
             if self.consumer_work is not None:
                 self.consumer_work[i] = len(active)
             qp = p[active]
@@ -469,7 +569,10 @@ class DirectPrefill:
             else:
                 swa = new_swa
             if i in (8, 14, 20):
+                t_wg = time.perf_counter()
                 self.bank.write_global(i, p, raw, caches[i], full)
+                global_writes += 1
+                self._tick("write_global", t_wg)
             source = 2 if i < 8 else 8 if i < 14 else 14 if i < 20 else 20
             if mem_global is None or i == source:
                 size = full.total_k_compressed[a.ratio_key]
@@ -487,10 +590,26 @@ class DirectPrefill:
                     cross_layer_runtime=native,
                 )
             tk = topk.index_select(0, active) if reuse else topk
-            memory, idx, lookup = self.bank.swa_memory(i, p, swa, qp)
+            t_swa = time.perf_counter()
+            min_key_pos = 0
+            if i == 20 and getattr(full, "yoco_compaction_enabled", False):
+                keep_tokens = int(os.environ.get("DEEPINFER_YOCO_PREFILL_KEEP_TOKENS", "140"))
+                min_key_pos = max(0, self.length - keep_tokens)
+            memory, idx, lookup = self.bank.swa_memory(i, p, swa, qp, min_key_pos=min_key_pos)
+            swa_calls += 1
+            self._tick("swa_memory", t_swa)
             joint = torch.cat((memory, mem_global))
-            ctx = a._prefill_attention(q, joint, tk, idx, 0, len(memory), m)
-            out = a._wv_and_o_proj(ctx, m.positions)
+            if hasattr(native, "prefill_kv_index"):
+                native.prefill_kv_index = None
+            if self._prefill_attn_takes_runtime:
+                ctx = a._prefill_attention(q, joint, tk, idx, 0, len(memory), m, native)
+            else:
+                ctx = a._prefill_attention(q, joint, tk, idx, 0, len(memory), m)
+            out = (
+                a._wv_and_o_proj(ctx, m.positions, is_prompt=True)
+                if self._wv_takes_is_prompt
+                else a._wv_and_o_proj(ctx, m.positions)
+            )
             wanted = torch.arange(max(0, self.length - 128), self.length, device=p.device)
             block = caches[i].swa_cache.shape[1]
             base = full.slot_mapping_store_swa[-1] - (self.length - 1) % block
@@ -533,6 +652,18 @@ class DirectPrefill:
                 records[i] = (h, lazy, swa)
             if reuse and self.release_layer_temporaries:
                 del prev
+        self.stage_work.append(
+            dict(
+                stage_tag=stage_tag or f"L{start}..{end - 1}",
+                start=start,
+                end=end,
+                total_rows=total_rows,
+                added_rows=len(added) if added is not None else None,
+                active_rows_by_layer=active_by_layer,
+                swa_memory_calls=swa_calls,
+                write_global_calls=global_writes,
+            )
+        )
         return PassResult(p, h, lazy, topk, records)
 
     def from_front(self, pos, *, final=False):
@@ -562,10 +693,13 @@ class DirectPrefill:
             caches[20].ca_cache, cm.load_segments_ca[mod.ratio_key], size, out=cross.loaded_prefill_kv[offset:]
         )
         h, lazy = state.hidden, state.lazy
-        features = h.new_empty((cm.total_q, self.model.dflash_input_size))
+        features = (
+            h.new_empty((cm.total_q, self.model.dflash_input_size)) if self.dflash is not None else None
+        )
         for i in range(21, self.model.num_layers):
             h, lazy = self.model.layers[i](h, caches[i], cm, lazy, cross_layer_runtime=cross, dflash_input=features)
-        self.dflash.update_main_cache(features, cm, caches)
+        if self.dflash is not None:
+            self.dflash.update_main_cache(features, cm, caches)
         if h.ndim == 2:
             h = HCLayerMixin.hc_post(h, lazy)
         if self.model.hc_shifted:
@@ -592,7 +726,9 @@ class DirectPrefill:
                 )
             with torch.inference_mode(), allow_cuda_sync():
                 frame, _, _, _, graph_size = self.runner._prepare_input_driver(seqs, metadata_zos, total_q)
+                t_fr = time.perf_counter()
                 self.front(frame, caches)
+                self._tick("front", t_fr)
                 if self.front_work < self.length:
                     cm = frame.get_consumer_view()
                     result = self.model.allocate_output(cm.total_q)
@@ -613,37 +749,61 @@ class DirectPrefill:
                         probe.window_size,
                         caches[2].ca_cache.shape[1] * probe.kv_compress_ratio,
                     )
+                    ensure_ngram_token_ids(self.model, full)
+                    normalize_metadata_views(full, torch)
                     pos = self.selector.first(self.front_scores)
                     self.masks = [pos]
-                    if self.complete_consumer and len(self.selector.fractions) == 1:
+                    anchors = self.selector.spec.anchor_layers
+                    if self.complete_consumer and len(anchors) == 1:
                         pos, _ = self.with_required_consumer(pos, full)
-                    initial = self.from_front(pos, final=len(self.selector.fractions) == 1)
-                    for stage, next_layer in enumerate((14, 20)[: len(self.selector.fractions) - 1], 1):
-                        previous = self.group(3 if stage == 1 else 14, next_layer, initial, full, caches)
+                    initial = self.from_front(pos, final=len(anchors) == 1)
+                    for stage, next_layer in enumerate(anchors[1:], 1):
+                        run_from = 3 if stage == 1 else anchors[stage - 1]
+                        t_st = time.perf_counter()
+                        previous = self.group(run_from, next_layer, initial, full, caches, stage_tag=f"stage{stage}_fwd")
+                        self._tick(f"stage{stage}_fwd", t_st)
                         if self.release_layer_temporaries:
                             del initial
+                        t_sc = time.perf_counter()
                         scores = self.suffix_scores(next_layer, previous, full, caches)
+                        self._tick(f"stage{stage}_score", t_sc)
                         union, added = self.selector.promote(pos, scores, stage)
                         self.masks.append(union)
                         # Every expert rank enters the same layer collectives even when tails cover the budget.
                         reuse = previous if len(added) else None
-                        if self.complete_consumer and stage == len(self.selector.fractions) - 1:
+                        final = stage == len(anchors) - 1
+                        if self.complete_consumer and final:
                             union, added = self.with_required_consumer(union, full, added)
-                        final = stage == len(self.selector.fractions) - 1
                         if self.release_layer_temporaries or (final and self.release_after_final_selection):
                             if reuse is not None:
                                 reuse = SimpleNamespace(pos=previous.pos, layers=dict(previous.layers))
                             del previous, scores
                             if not self.release_layer_temporaries:
                                 del initial
+                        t_bf = time.perf_counter()
                         initial = self.group(
-                            3, next_layer, self.from_front(union, final=final), full, caches, reuse, added
+                            3,
+                            next_layer,
+                            self.from_front(union, final=final),
+                            full,
+                            caches,
+                            reuse,
+                            added,
+                            stage_tag=f"stage{stage}_backfill",
                         )
+                        self._tick(f"stage{stage}_backfill", t_bf)
                         if self.selection_complete or self.release_layer_temporaries:
                             del reuse
                         pos = union
-                    first_layer = (3, 14, 20)[len(self.selector.fractions) - 1]
-                    result = self.tail(self.group(first_layer, 21, initial, full, caches), full, caches)
+                    first_layer = 3 if len(anchors) == 1 else anchors[-1]
+                    t_grp = time.perf_counter()
+                    final_state = self.group(first_layer, 21, initial, full, caches, stage_tag="final_group")
+                    self._tick("final_group", t_grp)
+                    t_tail = time.perf_counter()
+                    result = self.tail(final_state, full, caches)
+                    self._tick("tail", t_tail)
+                    if self._profile_phases and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0):
+                        print("[REDKNOT_PHASES]", {k: round(v, 4) for k, v in sorted(self.phase_timings.items())}, flush=True)
                     frame_positions = frame.get_consumer_view().positions.long()
                     rows = position_rows(full.get_consumer_view().positions.long(), frame_positions)
                     result = type(result)(hidden_states=result.hidden_states.index_select(0, rows))

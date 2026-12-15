@@ -1,10 +1,15 @@
-"""One portable safetensors file per model, document, and capture context."""
+"""One portable safetensors file per model, document, and capture context.
+
+Supports both device-resident banks (B300/H200/EP16) and host-resident streaming
+banks + chunk-streamed CPU offload capture (Ascend 950DT single-node EP8).
+"""
 import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+from .device_backend import assert_device_true, device_capability, is_npu, norm_weight_or_ones
 
 GLOBAL = (8, 14, 20)
 SWA = range(3, 21)
@@ -13,18 +18,33 @@ SWA = range(3, 21)
 def pack_int4(rows):
     import torch
 
+    if rows.ndim != 2 or rows.shape[1] == 0 or rows.shape[1] % 2 != 0:
+        raise ValueError(f"pack_int4 requires a 2D tensor with positive even width, got {tuple(rows.shape)}.")
     fp = rows.float()
+    if not bool(torch.isfinite(fp).all().item()):
+        raise ValueError("pack_int4 received non-finite input values.")
     scale = fp.abs().amax(-1, keepdim=True).clamp_min(1e-12) / 7
-    q = (fp / scale).round().clamp(-7, 7).to(torch.uint8) & 15
+    qi = (fp / scale).round().clamp(-7, 7).to(torch.int8)
+    # Explicit two's-complement 4-bit mapping: Ascend/ARM FP32->uint8 saturates negatives to 0.
+    q = torch.where(qi < 0, qi + 16, qi).to(torch.uint8)
     return ((q[:, ::2] | (q[:, 1::2] << 4)).contiguous(), scale.contiguous())
 
 
-def unpack_int4(packed, scale, index):
+def unpack_int4(packed, scale, index=None):
     import torch
 
-    pairs = packed.index_select(0, index)
-    x = torch.stack((pairs & 15, pairs >> 4), dim=-1).reshape(len(index), packed.shape[1] * 2).to(torch.int8)
-    return (torch.where(x >= 8, x - 16, x).float() * scale.index_select(0, index)).bfloat16()
+    if packed.ndim != 2 or scale.ndim != 2 or scale.shape[0] != packed.shape[0] or scale.shape[1] != 1:
+        raise ValueError(
+            f"unpack_int4 shape mismatch: packed={tuple(packed.shape)}, scale={tuple(scale.shape)}."
+        )
+    if index is not None:
+        pairs = packed.index_select(0, index)
+        sc = scale.index_select(0, index)
+    else:
+        pairs = packed
+        sc = scale
+    x = torch.stack((pairs & 15, pairs >> 4), dim=-1).reshape(pairs.shape[0], packed.shape[1] * 2).to(torch.int8)
+    return (torch.where(x >= 8, x - 16, x).float() * sc).bfloat16()
 
 
 def token_digest(ids):
@@ -40,14 +60,40 @@ def chunks(ids, size, left_overlap=0):
         yield start, end, ids[lower:end], start - lower
 
 
+CAPTURE_SCHEMA_VERSION = "v2-twos-complement"
+
+
+def converge_rank_errors(dist_mod, group, rank, local_err, context, *, exc_type=RuntimeError):
+    """Gather per-rank (exc_type_name, message) tuples so all ranks fail together instead of hanging collectives."""
+    if group:
+        world = dist_mod.get_world_size()
+        all_errs = [None] * world
+        dist_mod.all_gather_object(all_errs, local_err)
+        failures = [(r, err) for r, err in enumerate(all_errs) if err is not None]
+        if not failures:
+            return
+        if all(tn == "FileNotFoundError" for _, (tn, _) in failures):
+            detail = "; ".join(f"rank {r}: {msg}" for r, (_, msg) in failures)
+            raise FileNotFoundError(f"{context}: {detail}")
+        detail = "; ".join(f"rank {r} ({tn}): {msg}" for r, (tn, msg) in failures)
+        raise exc_type(f"{context}: {detail}")
+    if local_err is not None:
+        tn, msg = local_err
+        if tn == "FileNotFoundError":
+            raise FileNotFoundError(f"{context}: {msg}")
+        raise exc_type(f"{context} ({tn}): {msg}")
+
+
 class BankStore:
-    def __init__(self, directory, model_id, swa_precision="int4"):
+    def __init__(self, directory, model_id, swa_precision="int4", *, capture_version=CAPTURE_SCHEMA_VERSION):
         if not model_id:
             raise ValueError("A checkpoint identity is required.")
         if swa_precision not in ("int4", "bf16"):
             raise ValueError("Unsupported SWA precision.")
         self.swa_precision = swa_precision
-        self.directory = Path(directory) / hashlib.sha256(model_id.encode()).hexdigest()
+        self.capture_version = capture_version
+        ns = hashlib.sha256(f"{model_id}\0{capture_version}".encode()).hexdigest()
+        self.directory = Path(directory) / ns
         if swa_precision == "bf16":
             self.directory = self.directory / "swa-bf16"
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -68,87 +114,234 @@ class BankStore:
         rank = dist.get_rank() if group else 0
         key = self.key(tokens, trim)
         path = self.directory / (key + ".safetensors")
-        present = [path.is_file() if rank == 0 else None]
         if group:
-            dist.broadcast_object_list(present, src=0)
-        if present[0]:
+            vis_all = [False] * dist.get_world_size()
+            dist.all_gather_object(vis_all, path.is_file())
+        else:
+            vis_all = [path.is_file()]
+        if all(vis_all):
             return key
+        if any(vis_all):
+            missing = [r for r, ok in enumerate(vis_all) if not ok]
+            raise FileNotFoundError(
+                f"Cached bank file {path} is missing on ranks {missing}; multi-node runs require --bank on shared storage."
+            )
         payload = {}
-        values = capture(tokens)
-        for layer in SWA:
-            raw = values[f"swa_full.{layer}"][trim:]
-            if len(raw) != len(tokens) - trim:
-                raise ValueError("Incomplete SWA capture.")
-            if rank == 0:
-                name = f"swa_full.{layer}"
-                if self.swa_precision == "int4":
-                    packed, scale = pack_int4(raw)
-                    payload[name] = packed.cpu()
-                    payload[name + ".scale"] = scale.cpu()
-                else:
-                    payload[name] = raw.bfloat16().cpu().contiguous()
-        for layer in GLOBAL:
-            raw = values[f"global_raw.{layer}"][trim:]
-            if len(raw) != len(tokens) - trim:
-                raise ValueError("Incomplete global capture.")
-            if rank == 0:
-                payload[f"global_raw.{layer}"] = raw.bfloat16().cpu().contiguous()
+        cap_err = None
+        values = None
+        try:
+            values = capture(tokens)
+        except Exception as exc:
+            cap_err = (type(exc).__name__, str(exc))
+        converge_rank_errors(dist, group, rank, cap_err, f"Bank capture failed for key {key}")
+        expected_len = len(tokens) - trim
+        build_err = None
         if rank == 0:
-            with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as file:
-                tmp = Path(file.name)
             try:
-                save_file(
-                    payload,
-                    str(tmp),
-                    metadata=dict(
-                        model=self.model_id,
-                        key=key,
-                        tokens=str(len(tokens) - trim),
-                        left_trim=str(trim),
-                    ),
-                )
-                with tmp.open("rb") as file:
-                    os.fsync(file.fileno())
-                os.replace(tmp, path)
-            finally:
-                tmp.unlink(missing_ok=True)
+                for layer in SWA:
+                    name = f"swa_full.{layer}"
+                    entry = values[name]
+                    if isinstance(entry, tuple):
+                        packed, scale = entry
+                        packed = packed[trim:].cpu().contiguous()
+                        scale = scale[trim:].cpu().contiguous()
+                        if len(packed) != expected_len or len(scale) != expected_len:
+                            raise ValueError("Incomplete pre-packed SWA capture.")
+                        if self.swa_precision != "int4":
+                            raise ValueError("Pre-packed INT4 capture received for non-INT4 bank.")
+                        payload[name] = packed
+                        payload[name + ".scale"] = scale
+                    else:
+                        raw = entry[trim:]
+                        if len(raw) != expected_len:
+                            raise ValueError("Incomplete SWA capture.")
+                        if self.swa_precision == "int4":
+                            packed, scale = pack_int4(raw)
+                            payload[name] = packed.cpu().contiguous()
+                            payload[name + ".scale"] = scale.cpu().contiguous()
+                        else:
+                            payload[name] = raw.bfloat16().cpu().contiguous()
+                for layer in GLOBAL:
+                    raw = values[f"global_raw.{layer}"][trim:]
+                    if len(raw) != expected_len:
+                        raise ValueError("Incomplete global capture.")
+                    payload[f"global_raw.{layer}"] = raw.bfloat16().cpu().contiguous()
+                with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as file:
+                    tmp = Path(file.name)
+                try:
+                    save_file(
+                        payload,
+                        str(tmp),
+                        metadata=dict(
+                            model=self.model_id,
+                            key=key,
+                            tokens=str(expected_len),
+                            left_trim=str(trim),
+                            capture_version=self.capture_version,
+                            swa_precision=self.swa_precision,
+                        ),
+                    )
+                    with tmp.open("rb") as file:
+                        os.fsync(file.fileno())
+                    os.replace(tmp, path)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            except Exception as exc:
+                build_err = (type(exc).__name__, str(exc))
+        converge_rank_errors(dist, group, rank, build_err, f"Rank 0 bank build failed for key {key}")
         if group:
             dist.barrier()
+            post_vis = [False] * dist.get_world_size()
+            dist.all_gather_object(post_vis, path.is_file())
+        else:
+            post_vis = [path.is_file()]
+        if not all(post_vis):
+            missing = [r for r, ok in enumerate(post_vis) if not ok]
+            raise FileNotFoundError(
+                f"Newly written bank file {path} is missing after barrier on ranks {missing}; ensure --bank is shared across nodes."
+            )
         return key
 
-    def load(self, documents, device):
+    def load(self, documents, device, *, residency="device"):
         from safetensors import safe_open
 
+        if residency not in ("device", "host"):
+            raise ValueError(f"Unsupported bank residency {residency!r}; expected 'device' or 'host'.")
         tensors = {}
         for doc in documents:
             if doc.key in tensors:
                 continue
             with safe_open(str(self.directory / (doc.key + ".safetensors")), framework="pt", device="cpu") as f:
                 meta = f.metadata()
-                if meta["model"] != self.model_id or meta["key"] != doc.key or int(meta["tokens"]) != doc.end - doc.start:
-                    raise ValueError("Bank identity or token count differs.")
-                tensors[doc.key] = {k: f.get_tensor(k).to(device) for k in f.keys()}
+                if (
+                    meta.get("model") != self.model_id
+                    or meta.get("key") != doc.key
+                    or int(meta.get("tokens", -1)) != doc.end - doc.start
+                    or meta.get("capture_version", self.capture_version) != self.capture_version
+                    or meta.get("swa_precision", self.swa_precision) != self.swa_precision
+                ):
+                    raise ValueError("Bank identity, capture version, precision, or token count differs.")
+                if residency == "host":
+                    tensors[doc.key] = {k: f.get_tensor(k).contiguous() for k in f.keys()}
+                else:
+                    tensors[doc.key] = {k: f.get_tensor(k).to(device) for k in f.keys()}
         return tensors
 
 
 class BoundBank:
-    def __init__(self, native_layers, documents, length, tensors):
-        from deepinfer.utils import allow_cuda_sync
+    def __init__(self, native_layers, documents, length, tensors, *, ops=None, write_chunk_compressed=8192):
         import torch
-        from .runtime.s1_cache import NativeCacheOps
 
-        self.ops = NativeCacheOps(torch, allow_cuda_sync)
         self.layers, self.docs, self.length, self.tensors = native_layers, documents, length, tensors
+        self.write_chunk_compressed = write_chunk_compressed
+        if ops is not None:
+            self.ops = ops
+        else:
+            from deepinfer.utils import allow_cuda_sync
+            from .runtime.s1_cache import NativeCacheOps
 
-    def global_raw(self, layer, device):
+            self.ops = NativeCacheOps(torch, allow_cuda_sync)
+        # Precompute prompt-position -> flattened offline doc row index (-1 outside docs)
+        # and concatenate per-layer SWA doc tables once during bind so online `swa_memory`
+        # executes a single gather/H2D/unpack/prepare_swa per layer instead of looping per doc.
+        row_map = torch.full((length,), -1, dtype=torch.long)
+        offset = 0
+        for d in self.docs:
+            span = d.end - d.start
+            row_map[d.start : d.end] = torch.arange(offset, offset + span, dtype=torch.long)
+            offset += span
+        self._doc_row_map_cpu = row_map
+        self._doc_row_map_by_dev = {row_map.device: row_map}
+        self._swa_flat = {}
+        if self.docs:
+            for layer in SWA:
+                prefix = f"swa_full.{layer}"
+                if all(prefix in self.tensors.get(d.key, {}) for d in self.docs):
+                    self._swa_flat[layer] = self._build_flat_swa(layer)
+
+    def _get_doc_row_map(self, device):
+        cached = self._doc_row_map_by_dev.get(device)
+        if cached is None:
+            cached = self._doc_row_map_cpu.to(device)
+            self._doc_row_map_by_dev[device] = cached
+        return cached
+
+    def _build_flat_swa(self, layer):
+        import torch
+
+        prefix = f"swa_full.{layer}"
+        if len(self.docs) == 1:
+            table = self.tensors[self.docs[0].key]
+            return table[prefix], table.get(prefix + ".scale")
+        stored = torch.cat([self.tensors[d.key][prefix] for d in self.docs], dim=0).contiguous()
+        has_scale = prefix + ".scale" in self.tensors[self.docs[0].key]
+        if has_scale:
+            if not all((prefix + ".scale") in self.tensors[d.key] for d in self.docs):
+                raise ValueError(f"Mixed INT4/BF16 SWA tensors for layer {layer}.")
+            scale = torch.cat([self.tensors[d.key][prefix + ".scale"] for d in self.docs], dim=0).contiguous()
+        else:
+            if any((prefix + ".scale") in self.tensors[d.key] for d in self.docs):
+                raise ValueError(f"Mixed INT4/BF16 SWA tensors for layer {layer}.")
+            scale = None
+        return stored, scale
+
+    def _get_flat_swa(self, layer):
+        cached = self._swa_flat.get(layer)
+        if cached is None:
+            cached = self._build_flat_swa(layer)
+            self._swa_flat[layer] = cached
+        return cached
+
+    def _slice_to_device(self, tensor, start, end, device):
+        chunk = tensor[start:end]
+        return chunk.to(device) if chunk.device != device else chunk
+
+    def _assemble_global_slice(
+        self,
+        layer,
+        start_tok,
+        end_tok,
+        positions,
+        online_raw,
+        device,
+        *,
+        require_full=False,
+        online_bounds=None,
+    ):
         import torch
 
         width = 512 if layer == 20 else 1024
         dtype = torch.bfloat16 if layer == 20 else torch.float32
-        raw = torch.zeros((self.length, width), device=device, dtype=dtype)
+        span = end_tok - start_tok
+        buf = torch.zeros((span, width), device=device, dtype=dtype)
+        covered = torch.zeros(span, device=device, dtype=torch.bool) if require_full else None
+        key_name = f"global_raw.{layer}"
         for d in self.docs:
-            raw[d.start : d.end].copy_(self.tensors[d.key][f"global_raw.{layer}"])
-        return raw
+            lo = max(start_tok, d.start)
+            hi = min(end_tok, d.end)
+            if lo < hi:
+                src = self._slice_to_device(self.tensors[d.key][key_name], lo - d.start, hi - d.start, device)
+                buf[lo - start_tok : hi - start_tok].copy_(src)
+                if covered is not None:
+                    covered[lo - start_tok : hi - start_tok] = True
+        if positions is not None and online_raw is not None and positions.numel():
+            pos_long = positions.long()
+            if online_bounds is not None:
+                lo_idx, hi_idx = online_bounds
+            else:
+                lo_idx = int(torch.searchsorted(pos_long, start_tok, right=False).item())
+                hi_idx = int(torch.searchsorted(pos_long, end_tok, right=False).item())
+            if lo_idx < hi_idx:
+                local_pos = pos_long[lo_idx:hi_idx] - start_tok
+                buf.index_copy_(0, local_pos, online_raw[lo_idx:hi_idx].to(dtype))
+                if covered is not None:
+                    covered[local_pos] = True
+        if covered is not None and not bool(covered.all().item()):
+            raise RuntimeError("Missing uncovered global KV gap positions.")
+        return buf
+
+    def global_raw(self, layer, device):
+        return self._assemble_global_slice(layer, 0, self.length, None, None, device)
 
     def index_keys(self, layer):
         import torch
@@ -162,13 +355,21 @@ class BoundBank:
             a, z = (d.start + ratio - 1) // ratio, d.end // ratio
             for lo in range(a, z, 8192):
                 hi = min(lo + 8192, z)
-                raw = self.tensors[d.key][f"global_raw.{layer}"][lo * ratio - d.start : hi * ratio - d.start]
+                raw = self._slice_to_device(
+                    self.tensors[d.key][f"global_raw.{layer}"],
+                    lo * ratio - d.start,
+                    hi * ratio - d.start,
+                    dev,
+                )
                 canonical = self.ops.compress_canonical(mod, raw.float() if ratio == 2 else raw)
                 ik = ix.index_k_module.forward_pre_norm(mod.PackedWkv.norm(canonical))
                 pos = torch.arange(lo, hi, device=dev, dtype=torch.int32) * ratio
+                ik_w = norm_weight_or_ones(
+                    ix.index_k_module.norm.weight, ik.shape[-1], ik.dtype, ik.device, torch_module=torch
+                )
                 packed, scale = self.ops.transform(
                     ik,
-                    norm_args=self.ops.Norm(ix.index_k_module.norm.weight, ix.index_k_module.norm.variance_epsilon),
+                    norm_args=self.ops.Norm(ik_w, ix.index_k_module.norm.variance_epsilon),
                     rope_args=self.ops.Rope(
                         pos,
                         ix.rotary_emb.cos_sin_cache,
@@ -183,17 +384,67 @@ class BoundBank:
                     scales = scale.new_zeros((self.length // ratio, scale.numel() // len(pos)))
                 keys[lo:hi] = packed.reshape(hi - lo, -1)
                 scales[lo:hi] = scale.reshape(hi - lo, -1)
-        return keys, scales.flatten()
+        # Ascend DeepGEMM fp8_fp4_mqa_logits expects 2D sf_kv [num_kv_tokens, head_dim // 64] (int16);
+        # CUDA expects 1D flattened int32 scales.
+        if keys is None or scales is None:
+            raise ValueError(f"No complete index key pairs available for layer {layer}.")
+        if keys.ndim != 2 or scales.ndim != 2 or keys.shape[0] != scales.shape[0]:
+            raise ValueError(f"Unexpected index key/scale geometry: {tuple(keys.shape)} vs {tuple(scales.shape)}.")
+        if is_npu(torch):
+            if scales.dtype != torch.int16 or not scales.is_contiguous():
+                raise ValueError(
+                    f"Ascend DeepGEMM sf_kv contract violated: dtype={scales.dtype}, contiguous={scales.is_contiguous()}."
+                )
+            return keys.contiguous(), scales
+        return keys.contiguous(), scales.flatten()
 
     def write_global(self, layer, positions, online_raw, cache, meta):
+        """Stream global KV writes in bounded chunks (<=64 MiB per fp32 scratch buffer)."""
+        import torch
+
         mod = self.layers[layer].self_attn
         ratio = mod.kv_compress_ratio
-        raw = self.global_raw(layer, positions.device)
-        raw.index_copy_(0, positions.long(), online_raw.to(raw.dtype))
+        dev = positions.device
         count = self.length // ratio
-        for a in range(0, count, 32768):
-            z = min(count, a + 32768)
-            canonical = self.ops.compress_canonical(mod, raw[a * ratio : z * ratio].contiguous())
+        step = self.write_chunk_compressed
+        pos_long = positions.long()
+        # Unconditionally verify full coverage of all written & carry positions once upfront
+        # (single device->host check instead of per-chunk syncs, rejecting gaps before mutating KV cache).
+        covered = self._get_doc_row_map(dev) >= 0
+        if pos_long.numel():
+            covered[pos_long] = True
+        keep = min(self.length, cache.ca_state.shape[1]) if ratio == 2 else 0
+        required_end = count * ratio
+        ok = covered[:required_end].all()
+        if keep:
+            ok = ok & covered[self.length - keep : self.length].all()
+        if not bool(ok.item()):
+            raise RuntimeError("Missing uncovered global KV gap positions.")
+
+        chunk_starts = list(range(0, count, step))
+        chunk_edges = [a * ratio for a in chunk_starts] + [count * ratio]
+        if keep:
+            chunk_edges.extend([self.length - keep, self.length])
+        if pos_long.numel():
+            edge_idx = torch.searchsorted(
+                pos_long, torch.tensor(chunk_edges, device=dev, dtype=torch.long), right=False
+            ).cpu().tolist()
+        else:
+            edge_idx = [0] * len(chunk_edges)
+
+        for ci, a in enumerate(chunk_starts):
+            z = min(count, a + step)
+            chunk_raw = self._assemble_global_slice(
+                layer,
+                a * ratio,
+                z * ratio,
+                pos_long,
+                online_raw,
+                dev,
+                require_full=False,
+                online_bounds=(edge_idx[ci], edge_idx[ci + 1]),
+            )
+            canonical = self.ops.compress_canonical(mod, chunk_raw.contiguous())
             slots = meta.slot_mapping_store_ca[mod.ratio_key][a:z]
             view = SimpleNamespace(
                 positions_c={mod.ratio_key: meta.positions_c[mod.ratio_key][a:z]},
@@ -201,9 +452,20 @@ class BoundBank:
                 is_prompt=True,
             )
             self.ops.store_main_and_index(mod, canonical, cache, view)
-        self.ops.update_compressor_carry(mod, raw, cache, meta, self.length)
+        if keep:
+            carry_raw = self._assemble_global_slice(
+                layer,
+                self.length - keep,
+                self.length,
+                pos_long,
+                online_raw,
+                dev,
+                require_full=False,
+                online_bounds=(edge_idx[-2], edge_idx[-1]),
+            )
+            self.ops.update_compressor_carry(mod, carry_raw, cache, meta, self.length)
 
-    def swa_memory(self, layer, positions, prepared, query):
+    def swa_memory(self, layer, positions, prepared, query, *, min_key_pos=0):
         """Map each selected query to its literal causal SWA window plus the final decode ring."""
         import torch
 
@@ -211,7 +473,10 @@ class BoundBank:
         needed = torch.zeros(self.length, device=dev, dtype=torch.bool)
         diff = torch.zeros(self.length + 1, device=dev, dtype=torch.int32)
         ones = torch.ones_like(query, dtype=diff.dtype)
-        diff.index_add_(0, (query - 127).clamp_min(0), ones)
+        q_start = (query - 127).clamp_min(0)
+        if min_key_pos > 0:
+            q_start = torch.where(query >= min_key_pos, q_start.clamp_min(min_key_pos), q_start)
+        diff.index_add_(0, q_start, ones)
         diff.index_add_(0, query + 1, -ones)
         needed[:] = diff.cumsum(0)[:-1] > 0
         needed[max(0, self.length - 128) :] = True
@@ -221,27 +486,41 @@ class BoundBank:
         memory = prepared.new_empty((len(absolute), 1, 512))
         offline = needed.clone()
         offline[positions] = False
-        for d in self.docs:
-            ix = torch.where(offline[d.start : d.end])[0]
-            if ix.numel():
-                prefix = f"swa_full.{layer}"
-                table = self.tensors[d.key]
-                if prefix + ".scale" in table:
-                    raw = unpack_int4(table[prefix], table[prefix + ".scale"], ix)
+        offline_pos = torch.where(offline)[0]
+        if offline_pos.numel():
+            if not self.docs:
+                raise RuntimeError("Missing non-document online KV.")
+            flat_ix = self._get_doc_row_map(dev).index_select(0, offline_pos)
+            assert_device_true(flat_ix >= 0, "Missing non-document online KV.", torch_module=torch)
+            stored, scale = self._get_flat_swa(layer)
+            if stored.device != dev:
+                ix_src = flat_ix.cpu()
+                if int(ix_src.min().item()) < 0:
+                    raise RuntimeError("Missing non-document online KV.")
+                if scale is not None:
+                    packed_sel = stored.index_select(0, ix_src).to(dev)
+                    scale_sel = scale.index_select(0, ix_src).to(dev)
+                    raw = unpack_int4(packed_sel, scale_sel)
                 else:
-                    raw = table[prefix].index_select(0, ix)
-                pos = (ix + d.start).int()
-                memory.index_copy_(0, lookup[pos.long()], self.ops.prepare_swa(self.layers[layer].self_attn, raw, pos))
-            offline[d.start : d.end] = False
-        torch._assert_async(~offline.any(), "Missing non-document online KV.")
+                    raw = stored.index_select(0, ix_src).to(dev)
+            else:
+                if scale is not None:
+                    raw = unpack_int4(stored, scale, flat_ix)
+                else:
+                    raw = stored.index_select(0, flat_ix)
+            pos = offline_pos.int()
+            memory.index_copy_(0, lookup[offline_pos], self.ops.prepare_swa(self.layers[layer].self_attn, raw, pos))
         hit = needed[positions]
         memory.index_copy_(0, lookup[positions[hit]], prepared[hit])
-        local = query[:, None] + torch.arange(-127, 1, device=dev)
-        idx = torch.where(local >= 0, lookup[local.clamp_min(0)], -1).int()
+        # Left-pack valid SWA indices before -1 padding to match native expand_swa_index layout;
+        # Ascend sparse attention kernels require valid indices to precede -1 padding on rows q < 127.
+        local = q_start[:, None] + torch.arange(128, device=dev)
+        valid = local <= query[:, None]
+        idx = torch.where(valid, lookup[local.clamp_max(self.length - 1)], -1).int()
         return memory, idx, lookup
 
 
-def document_capture(engine, tokens, chunk_size):
+def document_capture(engine, tokens, chunk_size, *, swa_precision=None, stream_to_cpu=None):
     """Capture offline KV on drained native pages, discarding state after physical layer 20."""
     from collections import defaultdict
     from contextlib import ExitStack
@@ -263,8 +542,15 @@ def document_capture(engine, tokens, chunk_size):
     block = runner.block_size
     if 1 + ceil(len(tokens) / block) > engine.cache_config.num_gpu_blocks:
         raise ValueError("Document exceeds the available native page pool.")
-    if torch.cuda.get_device_capability() == (9, 0):
+    if device_capability(torch) == (9, 0):
         chunk_size = min(chunk_size, 16384)
+    dist = torch.distributed
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    if stream_to_cpu is None:
+        stream_to_cpu = is_npu(torch)
+    pack_inline = stream_to_cpu and swa_precision == "int4"
+    keep_tensors = (not stream_to_cpu) or (rank == 0)
+
     arr = np.asarray(tokens, dtype=np.int32)
     encoded = api.CompressedTokenizer.encode(arr) if runner.model_config.use_compressed_tokenizer else arr
     data, compact_ids = api.SequenceData(arr), api.SequenceData(encoded)
@@ -276,25 +562,36 @@ def document_capture(engine, tokens, chunk_size):
         original = getattr(obj, name)
 
         def forward(*args, **kwargs):
-            if kind == "swa_full":
-                value = ops.normalize_swa(obj, args[0]).detach().clone()
+            if kind == "swa_full" and keep_tensors:
+                value = ops.normalize_swa(obj, args[0]).detach()
+                if pack_inline:
+                    p, s = pack_int4(value)
+                    saved[f"{kind}.{layer}"].append((p.cpu(), s.cpu()))
+                elif stream_to_cpu:
+                    saved[f"{kind}.{layer}"].append(value.bfloat16().cpu())
+                else:
+                    saved[f"{kind}.{layer}"].append(value.clone())
             output = original(*args, **kwargs)
-            if kind == "global_raw":
+            if kind == "global_raw" and keep_tensors:
                 value = output[0] if name == "_project_current_hidden_inputs" else output
                 value = value.detach().bfloat16()
-            saved[f"{kind}.{layer}"].append(value)
+                saved[f"{kind}.{layer}"].append(value.cpu() if stream_to_cpu else value)
             return output
 
         return patch.object(obj, name, forward)
 
     with torch.inference_mode(), allow_cuda_sync(), ExitStack() as ctx:
-        for i in SWA:
-            a = model.layers[i].self_attn
-            ctx.enter_context(observe(i, a, "_prepare_swa_kv", "swa_full"))
-            if i in (8, 14):
-                ctx.enter_context(observe(i, a, "_project_current_hidden_inputs", "global_raw"))
-            if i == 20:
-                ctx.enter_context(observe(i, a.shared_hidden_kv_proj, "forward", "global_raw"))
+        if keep_tensors:
+            for i in SWA:
+                a = model.layers[i].self_attn
+                ctx.enter_context(observe(i, a, "_prepare_swa_kv", "swa_full"))
+                if i in (8, 14):
+                    ctx.enter_context(observe(i, a, "_project_current_hidden_inputs", "global_raw"))
+                if i == 20:
+                    if getattr(a, "shared_hidden_kv_proj", None) is not None:
+                        ctx.enter_context(observe(i, a.shared_hidden_kv_proj, "forward", "global_raw"))
+                    else:
+                        ctx.enter_context(observe(i, a, "_project_current_hidden_inputs", "global_raw"))
         for start in range(0, len(arr), chunk_size):
             end = min(start + chunk_size, len(arr))
             seq = api.SequenceMetadata(
@@ -320,4 +617,15 @@ def document_capture(engine, tokens, chunk_size):
             h, lazy = model.embed_tokens(meta.input_ids), None
             for i in range(21):
                 h, lazy = model.layers[i](h, caches[i], meta, lazy, embed_hook=hooks.get(i), cross_layer_runtime=cross)
-    return {k: torch.cat(v, dim=0) if len(v) > 1 else v[0] for k, v in saved.items()}
+    if not keep_tensors:
+        return {}
+    result = {}
+    for k, v in saved.items():
+        if isinstance(v[0], tuple):
+            result[k] = (
+                torch.cat([p for p, _ in v], dim=0) if len(v) > 1 else v[0][0],
+                torch.cat([s for _, s in v], dim=0) if len(v) > 1 else v[0][1],
+            )
+        else:
+            result[k] = torch.cat(v, dim=0) if len(v) > 1 else v[0]
+    return result
